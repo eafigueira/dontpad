@@ -1,12 +1,14 @@
-const localtunnel = require('localtunnel');
 const express = require('express');
 const WebSocket = require('ws');
 const http = require('http');
 const https = require('https');
 const path = require('path');
+const os = require('os');
 const { exec, spawn } = require('child_process');
 const { promisify } = require('util');
+const { pipeline } = require('stream/promises');
 const fs = require('fs');
+const fsp = fs.promises;
 const multer = require('multer');
 const net = require('net');
 
@@ -14,23 +16,22 @@ const run = promisify(exec);
 
 const SUBDOMAIN = process.argv[2];
 const PORT = parseInt(process.argv[3], 10);
-const TUNNEL_MODE = (process.argv[4] || process.env.TUNNEL_MODE || 'lt').toLowerCase();
-const TUNNEL_HOST = process.env.TUNNEL_HOST || 'https://loca.lt';
-const TUNNEL_RELEASE_TOKEN = process.env.TUNNEL_RELEASE_TOKEN || '';
-const SUBDOMAIN_WAIT_MS = 5000;
-const SUBDOMAIN_RELEASE_POLL_MS = 1000;
-const SUBDOMAIN_RELEASE_POLLS = 8;
+const TUNNEL_MODE_RAW = (process.argv[4] || process.env.TUNNEL_MODE || 'cloudflare').toLowerCase();
+const TUNNEL_MODE = TUNNEL_MODE_RAW === 'lt' ? 'cloudflare' : TUNNEL_MODE_RAW;
 
 if (!SUBDOMAIN || !PORT) {
-  console.error('Uso: editor.exe <subdomínio> <porta> [lt|none|cloudflare]');
-  console.error('  lt         — túnel loca.lt/localtunnel (padrão)');
+  console.error('Uso: code-mirror.exe <nome> <porta> [cloudflare|none]');
+  console.error('  cloudflare — túnel Cloudflare (padrão; baixa cloudflared se faltar)');
   console.error('  none       — só localhost/LAN (sem túnel externo)');
-  console.error('  cloudflare — cloudflared quick tunnel (mais estável; precisa cloudflared no PATH)');
+  process.exit(1);
+}
+
+if (TUNNEL_MODE !== 'cloudflare' && TUNNEL_MODE !== 'none') {
+  console.error(`Modo de túnel desconhecido: "${TUNNEL_MODE_RAW}". Use cloudflare ou none.`);
   process.exit(1);
 }
 
 let serverInstance;
-let tunnelInstance;
 let cloudflareProcess;
 let interval;
 let shuttingDown = false;
@@ -149,17 +150,9 @@ async function closeTunnel() {
   clearTunnelTimers();
 
   if (cloudflareProcess) {
+    cloudflareProcess.killedByUs = true;
     cloudflareProcess.kill();
     cloudflareProcess = null;
-  }
-
-  if (tunnelInstance) {
-    try {
-      await tunnelInstance.close();
-    } catch {
-      // ignore
-    }
-    tunnelInstance = null;
   }
 
   tunnelUrl = null;
@@ -174,153 +167,144 @@ function stopServer() {
   }
 }
 
-function getTunnelApiOrigin() {
-  try {
-    return new URL(TUNNEL_HOST).origin;
-  } catch {
-    return 'https://loca.lt';
+const CLOUDFLARED_MIN_BYTES = 1_000_000;
+
+function cloudflaredAssetName() {
+  const plat = process.platform;
+  const arch = process.arch;
+  if (plat === 'win32') {
+    return arch === 'arm64' ? 'cloudflared-windows-arm64.exe' : 'cloudflared-windows-amd64.exe';
   }
+  if (plat === 'darwin') {
+    return arch === 'arm64' ? 'cloudflared-darwin-arm64' : 'cloudflared-darwin-amd64';
+  }
+  if (arch === 'arm64') return 'cloudflared-linux-arm64';
+  return 'cloudflared-linux-amd64';
 }
 
-function tunnelApiRequest(method, apiPath, headers = {}) {
+function whichCloudflared() {
   return new Promise((resolve) => {
-    const url = new URL(apiPath, getTunnelApiOrigin());
-    const lib = url.protocol === 'https:' ? https : http;
-    const req = lib.request(
-      {
-        hostname: url.hostname,
-        port: url.port || (url.protocol === 'https:' ? 443 : 80),
-        path: url.pathname + url.search,
-        method,
-        timeout: 12000,
-        headers,
-      },
-      (res) => {
-        let body = '';
-        res.on('data', (chunk) => {
-          body += chunk;
-        });
-        res.on('end', () => {
-          let json = null;
-          try {
-            json = JSON.parse(body);
-          } catch {
-            // resposta não-JSON
-          }
-          resolve({ status: res.statusCode, body, json });
-        });
-      }
-    );
-    req.on('timeout', () => {
-      req.destroy();
-      resolve({ status: 0, body: '', json: null });
+    const child =
+      process.platform === 'win32'
+        ? spawn('where.exe', ['cloudflared'], { windowsHide: true })
+        : spawn('which', ['cloudflared']);
+    let out = '';
+    child.stdout.on('data', (d) => {
+      out += d.toString();
     });
-    req.on('error', () => resolve({ status: 0, body: '', json: null }));
-    req.end();
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => {
+      if (code !== 0) return resolve(null);
+      const first = out
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      resolve(first || null);
+    });
   });
 }
 
-async function checkSubdomainStatus(subdomain) {
-  const res = await tunnelApiRequest(
-    'GET',
-    `/api/tunnels/${encodeURIComponent(subdomain)}/status`
-  );
-
-  if (res.status === 404) {
-    return { state: 'free' };
-  }
-  if (res.status === 200 && res.json) {
-    return {
-      state: 'in_use',
-      connectedSockets: res.json.connected_sockets ?? 0,
-    };
-  }
-  return { state: 'unknown', httpStatus: res.status };
+function getFollow(url, redirectsLeft = 8) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('http:') ? http : https;
+    lib
+      .get(url, { headers: { 'User-Agent': 'code-mirror' } }, (res) => {
+        const code = res.statusCode || 0;
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error('Muitos redirects ao baixar cloudflared'));
+            return;
+          }
+          resolve(getFollow(new URL(res.headers.location, url).toString(), redirectsLeft - 1));
+          return;
+        }
+        resolve({ statusCode: res.statusCode, stream: res });
+      })
+      .on('error', reject);
+  });
 }
 
-async function requestSubdomainRelease(subdomain) {
-  if (!TUNNEL_RELEASE_TOKEN) {
-    return { attempted: false };
-  }
-
-  const authHeader = TUNNEL_RELEASE_TOKEN.startsWith('Bearer ')
-    ? TUNNEL_RELEASE_TOKEN
-    : `Bearer ${TUNNEL_RELEASE_TOKEN}`;
-
-  const res = await tunnelApiRequest(
-    'DELETE',
-    `/api/tunnels/${encodeURIComponent(subdomain)}`,
-    { Authorization: authHeader }
-  );
-
-  if (res.status >= 200 && res.status < 300) {
-    return { attempted: true, ok: true };
-  }
-
-  const message = (res.json && res.json.error) || res.body || `HTTP ${res.status}`;
-  return { attempted: true, ok: false, message };
-}
-
-async function waitUntilSubdomainFree(subdomain, reason) {
-  const status = await checkSubdomainStatus(subdomain);
-
-  if (status.state === 'free') {
+async function isUsableBinary(filePath) {
+  try {
+    const st = await fsp.stat(filePath);
+    if (!st.isFile() || st.size < CLOUDFLARED_MIN_BYTES) return false;
+    if (process.platform === 'win32') {
+      const fh = await fsp.open(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(2);
+        await fh.read(buf, 0, 2, 0);
+        return buf.toString('ascii') === 'MZ';
+      } finally {
+        await fh.close();
+      }
+    }
     return true;
-  }
-
-  if (status.state === 'in_use') {
-    console.warn('');
-    console.warn(`⚠️ Subdomínio "${subdomain}" em uso no loca.lt (${reason}).`);
-    console.warn(`   Conexões ativas no servidor: ${status.connectedSockets}`);
-    console.warn('   Feche outro editor.exe/lt ou aguarde liberar.');
-    console.warn(`   Nova verificação em ${SUBDOMAIN_WAIT_MS / 1000}s...`);
-    console.warn('');
+  } catch {
     return false;
   }
-
-  return true;
 }
 
-async function releaseSubdomainOnShutdown() {
-  if (TUNNEL_MODE !== 'lt' || !getTunnelApiOrigin().includes('loca.lt')) {
-    return;
+async function downloadCloudflared(dest) {
+  const asset = cloudflaredAssetName();
+  const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/${asset}`;
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.download`;
+  await fsp.rm(tmp, { force: true }).catch(() => undefined);
+
+  const { statusCode, stream } = await getFollow(url);
+  if (!statusCode || statusCode >= 400) {
+    stream.resume();
+    throw new Error(`Falha ao baixar cloudflared (HTTP ${statusCode})`);
   }
 
-  const release = await requestSubdomainRelease(SUBDOMAIN);
-  if (release.attempted) {
-    if (release.ok) {
-      console.log('🔓 API de liberação aceitou o pedido (DELETE /api/tunnels).');
-    } else {
-      console.warn(`⚠️ API de liberação: ${release.message}`);
+  await pipeline(stream, fs.createWriteStream(tmp));
+  const st = await fsp.stat(tmp);
+  if (st.size < CLOUDFLARED_MIN_BYTES) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw new Error(
+      `Download do cloudflared parece inválido (${st.size} bytes). Verifique acesso ao GitHub.`
+    );
+  }
+
+  const fh = await fsp.open(tmp, 'r');
+  try {
+    const buf = Buffer.alloc(2);
+    await fh.read(buf, 0, 2, 0);
+    if (process.platform === 'win32' && buf.toString('ascii') !== 'MZ') {
+      throw new Error('Arquivo baixado não é um executável Windows (cabeçalho MZ ausente)');
     }
+  } finally {
+    await fh.close();
   }
 
-  console.log(`🔍 Confirmando se "${SUBDOMAIN}" foi liberado...`);
-
-  for (let i = 0; i < SUBDOMAIN_RELEASE_POLLS; i++) {
-    await new Promise((r) => setTimeout(r, SUBDOMAIN_RELEASE_POLL_MS));
-    const status = await checkSubdomainStatus(SUBDOMAIN);
-    if (status.state === 'free') {
-      console.log(`✅ Subdomínio "${SUBDOMAIN}" livre no loca.lt.`);
-      return;
-    }
+  await fsp.rm(dest, { force: true }).catch(() => undefined);
+  await fsp.rename(tmp, dest);
+  if (process.platform !== 'win32') {
+    await fsp.chmod(dest, 0o755);
   }
+}
 
-  const final = await checkSubdomainStatus(SUBDOMAIN);
-  if (final.state === 'in_use') {
-    console.warn(`⚠️ "${SUBDOMAIN}" ainda consta em uso (${final.connectedSockets} socket(s)).`);
-    if (!TUNNEL_RELEASE_TOKEN) {
-      console.warn('   Defina TUNNEL_RELEASE_TOKEN se tiver token para DELETE /api/tunnels/{nome}.');
-    }
-    console.warn('   Pode ser outro processo ou atraso do servidor — tente de novo em alguns minutos.');
-  } else if (final.state === 'unknown') {
-    console.warn('⚠️ Não foi possível confirmar liberação (API indisponível).');
-  }
+async function ensureCloudflared() {
+  const existing = await whichCloudflared();
+  if (existing && (await isUsableBinary(existing))) return existing;
+
+  const binName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  const shared = path.join(os.homedir(), '.folder-bridge', 'bin', binName);
+  if (await isUsableBinary(shared)) return shared;
+
+  const local = path.join(os.homedir(), '.code-mirror', 'bin', binName);
+  if (await isUsableBinary(local)) return local;
+
+  await fsp.rm(local, { force: true }).catch(() => undefined);
+  console.log('⬇️ cloudflared não encontrado — baixando a release mais recente…');
+  await downloadCloudflared(local);
+  console.log(`✅ cloudflared instalado em ${local}`);
+  return local;
 }
 
 async function stopTunnel() {
   await closeTunnel();
-  await releaseSubdomainOnShutdown();
   console.log('🔌 Tunnel encerrado.');
 }
 
@@ -357,14 +341,6 @@ function scheduleSaveState(text) {
   }, 400);
 }
 
-function tunnelSlug(url) {
-  return new URL(url).hostname.split('.')[0];
-}
-
-function tunnelHasRequestedSubdomain(url) {
-  return tunnelSlug(url) === SUBDOMAIN;
-}
-
 function publishTunnelUrl(url) {
   tunnelUrl = url;
   fs.writeFileSync(TUNNEL_URL_FILE, `${url}\n`, 'utf8');
@@ -372,39 +348,6 @@ function publishTunnelUrl(url) {
   console.log(`🌐 URL pública: ${url}`);
   console.log(`   (salva em ${TUNNEL_URL_FILE})`);
   console.log('');
-}
-
-function attachLocalTunnelListeners(instance) {
-  instance.on('close', () => {
-    if (!shuttingDown) {
-      tunnelInstance = null;
-      tunnelUrl = null;
-      scheduleTunnelReconnect('túnel fechado pelo servidor');
-    }
-  });
-
-  instance.on('error', (err) => {
-    if (!shuttingDown) {
-      console.error('❌ Erro no túnel:', err.message);
-      tunnelInstance = null;
-      tunnelUrl = null;
-      scheduleTunnelReconnect(err.message);
-    }
-  });
-}
-
-async function fetchTunnelPassword() {
-  if (!TUNNEL_HOST.includes('loca.lt')) return;
-  try {
-    const { stdout } = await run('curl -s --max-time 10 https://loca.lt/mytunnelpassword');
-    const password = stdout.trim();
-    if (password) {
-      console.log(`🔐 Senha na 1ª visita ao loca.lt: ${password}`);
-      console.log('   (é o seu IP público — visitantes digitam na página de aviso do loca.lt)');
-    }
-  } catch {
-    console.warn('⚠️ Não foi possível obter senha do túnel automaticamente.');
-  }
 }
 
 function startTunnelHealthCheck() {
@@ -423,7 +366,6 @@ function startTunnelHealthCheck() {
           path: '/health',
           method: 'GET',
           timeout: 15000,
-          headers: { 'bypass-tunnel-reminder': 'true' },
         },
         (res) => {
           res.resume();
@@ -459,62 +401,30 @@ async function forceTunnelReconnect(reason) {
   scheduleTunnelReconnect(reason);
 }
 
-async function startLocalTunnel() {
-  while (!shuttingDown) {
-    const ready = await waitUntilSubdomainFree(SUBDOMAIN, 'verificado via GET /api/tunnels/.../status');
-    if (!ready) {
-      await new Promise((r) => setTimeout(r, SUBDOMAIN_WAIT_MS));
-      continue;
-    }
+async function startCloudflareTunnel() {
+  const bin = await ensureCloudflared();
+  console.log(`🚇 cloudflared: ${bin}`);
 
-    const instance = await localtunnel({
-      port: PORT,
-      subdomain: SUBDOMAIN,
-      host: TUNNEL_HOST,
-      local_host: '127.0.0.1',
-    });
-
-    if (tunnelHasRequestedSubdomain(instance.url)) {
-      tunnelInstance = instance;
-      publishTunnelUrl(instance.url);
-      await fetchTunnelPassword();
-      attachLocalTunnelListeners(instance);
-      return;
-    }
-
-    const received = tunnelSlug(instance.url);
-    console.warn('');
-    console.warn(`⚠️ Pedido de "${SUBDOMAIN}" retornou "${received}" (conflito após abrir túnel).`);
-    console.warn('   Fechando túnel incorreto e tentando de novo...');
-    console.warn('');
-
-    try {
-      await instance.close();
-    } catch {
-      // ignore
-    }
-
-    await new Promise((r) => setTimeout(r, SUBDOMAIN_WAIT_MS));
-  }
-}
-
-function startCloudflareTunnel() {
   return new Promise((resolve, reject) => {
     if (cloudflareProcess) {
+      cloudflareProcess.killedByUs = true;
       cloudflareProcess.kill();
       cloudflareProcess = null;
     }
 
     const child = spawn(
-      'cloudflared',
+      bin,
       ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate'],
       { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     );
     cloudflareProcess = child;
 
     let settled = false;
+    let output = '';
     const tryResolve = (text) => {
-      const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      process.stderr.write(text);
+      output = (output + text).slice(-8000);
+      const match = output.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
       if (match && !settled) {
         settled = true;
         publishTunnelUrl(match[0]);
@@ -526,20 +436,19 @@ function startCloudflareTunnel() {
     child.stderr.on('data', (chunk) => tryResolve(chunk.toString()));
 
     child.on('error', (err) => {
-      if (err.code === 'ENOENT') {
-        reject(
-          new Error(
-            'cloudflared não encontrado no PATH. Baixe em https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/'
-          )
-        );
-      } else {
-        reject(err);
-      }
+      if (settled) return;
+      settled = true;
+      reject(err);
     });
 
     child.on('close', (code) => {
-      cloudflareProcess = null;
-      if (!shuttingDown && settled) {
+      if (cloudflareProcess === child) cloudflareProcess = null;
+      if (!settled) {
+        settled = true;
+        reject(new Error(`cloudflared encerrou antes da URL (código ${code})`));
+        return;
+      }
+      if (!shuttingDown && !child.killedByUs) {
         tunnelUrl = null;
         scheduleTunnelReconnect(`cloudflared encerrou (código ${code})`);
       }
@@ -547,10 +456,12 @@ function startCloudflareTunnel() {
 
     setTimeout(() => {
       if (!settled) {
+        settled = true;
+        child.killedByUs = true;
         child.kill();
-        reject(new Error('timeout aguardando URL do cloudflared (60s)'));
+        reject(new Error('timeout aguardando URL do cloudflared (90s)'));
       }
-    }, 60000);
+    }, 90000);
   });
 }
 
@@ -564,13 +475,7 @@ async function startTunnel() {
   try {
     await closeTunnel();
     await new Promise((r) => setTimeout(r, 1500));
-
-    if (TUNNEL_MODE === 'cloudflare') {
-      await startCloudflareTunnel();
-    } else {
-      await startLocalTunnel();
-    }
-
+    await startCloudflareTunnel();
     resetTunnelBackoff();
     startTunnelHealthCheck();
   } catch (err) {
@@ -608,7 +513,49 @@ function safeUploadFilename(originalName) {
 }
 
 const pendingUploads = new Map();
+const pendingImages = new Map();
 const UPLOAD_SESSION_MS = 5 * 60 * 1000;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_SHARED_IMAGES = 40;
+const sharedImages = new Map();
+
+function clearPendingImage(id) {
+  const pending = pendingImages.get(id);
+  if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  pendingImages.delete(id);
+}
+
+function isAllowedImageMime(mime) {
+  return /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(mime);
+}
+
+function addSharedImage({ id, mimeType, name, data }) {
+  sharedImages.set(id, { id, mimeType, name, data, createdAt: Date.now() });
+
+  while (sharedImages.size > MAX_SHARED_IMAGES) {
+    const oldest = [...sharedImages.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+    sharedImages.delete(oldest.id);
+    broadcast({ type: 'imageRemoved', id: oldest.id });
+  }
+
+  broadcast({ type: 'imageAdded', id, mimeType, name, data });
+  console.log(`🖼️ Imagem compartilhada: ${name} (${id})`);
+}
+
+function sendImageSync(ws) {
+  for (const img of sharedImages.values()) {
+    ws.send(
+      JSON.stringify({
+        type: 'imageAdded',
+        id: img.id,
+        mimeType: img.mimeType,
+        name: img.name,
+        data: img.data,
+      })
+    );
+  }
+}
 
 function clearPendingUpload(id) {
   const pending = pendingUploads.get(id);
@@ -714,6 +661,7 @@ wss.on('connection', (ws) => {
   clients.add(ws);
 
   ws.send(JSON.stringify({ type: 'init', text: currentText }));
+  sendImageSync(ws);
 
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -727,6 +675,108 @@ wss.on('connection', (ws) => {
       return;
     }
     if (data.type === 'ping') return;
+
+    if (data.type === 'imageStart') {
+      const { id, mimeType, name, size, totalChunks } = data;
+      if (
+        typeof id !== 'string' ||
+        typeof mimeType !== 'string' ||
+        typeof name !== 'string' ||
+        typeof size !== 'number' ||
+        typeof totalChunks !== 'number' ||
+        !isAllowedImageMime(mimeType) ||
+        size <= 0 ||
+        size > MAX_IMAGE_BYTES ||
+        totalChunks < 1 ||
+        totalChunks > 500
+      ) {
+        ws.send(JSON.stringify({ type: 'imageDone', id, ok: false, error: 'Imagem inválida.' }));
+        return;
+      }
+      clearPendingImage(id);
+      pendingImages.set(id, {
+        mimeType,
+        name,
+        size,
+        totalChunks,
+        chunks: new Array(totalChunks),
+        received: 0,
+        ws,
+        timer: setTimeout(() => clearPendingImage(id), UPLOAD_SESSION_MS),
+      });
+      ws.send(JSON.stringify({ type: 'imageProgress', id, percent: 0 }));
+      return;
+    }
+
+    if (data.type === 'imageChunk') {
+      const { id, index, data: chunkData } = data;
+      const pending = pendingImages.get(id);
+      if (
+        !pending ||
+        pending.ws !== ws ||
+        typeof index !== 'number' ||
+        typeof chunkData !== 'string' ||
+        index < 0 ||
+        index >= pending.totalChunks
+      ) {
+        return;
+      }
+      if (pending.chunks[index]) return;
+
+      let chunk;
+      try {
+        chunk = Buffer.from(chunkData, 'base64');
+      } catch {
+        ws.send(JSON.stringify({ type: 'imageDone', id, ok: false, error: 'Chunk inválido.' }));
+        clearPendingImage(id);
+        return;
+      }
+
+      pending.chunks[index] = chunk;
+      pending.received++;
+      const percent = Math.min(99, Math.round((pending.received / pending.totalChunks) * 100));
+      ws.send(JSON.stringify({ type: 'imageProgress', id, percent }));
+      return;
+    }
+
+    if (data.type === 'imageEnd') {
+      const { id } = data;
+      const pending = pendingImages.get(id);
+      if (!pending || pending.ws !== ws) {
+        ws.send(JSON.stringify({ type: 'imageDone', id, ok: false, error: 'Sessão de imagem não encontrada.' }));
+        return;
+      }
+      clearPendingImage(id);
+
+      if (pending.received !== pending.totalChunks || pending.chunks.some((c) => !c)) {
+        ws.send(JSON.stringify({ type: 'imageDone', id, ok: false, error: 'Imagem incompleta.' }));
+        return;
+      }
+
+      const buffer = Buffer.concat(pending.chunks);
+      if (buffer.length > MAX_IMAGE_BYTES) {
+        ws.send(JSON.stringify({ type: 'imageDone', id, ok: false, error: 'Imagem muito grande.' }));
+        return;
+      }
+
+      const dataB64 = buffer.toString('base64');
+      addSharedImage({
+        id,
+        mimeType: pending.mimeType,
+        name: pending.name,
+        data: dataB64,
+      });
+      ws.send(JSON.stringify({ type: 'imageProgress', id, percent: 100 }));
+      ws.send(JSON.stringify({ type: 'imageDone', id, ok: true }));
+      return;
+    }
+
+    if (data.type === 'imageRemove') {
+      if (typeof data.id !== 'string' || !sharedImages.has(data.id)) return;
+      sharedImages.delete(data.id);
+      broadcast({ type: 'imageRemoved', id: data.id });
+      return;
+    }
 
     if (data.type === 'uploadStart') {
       const { id, name, size, totalChunks } = data;
@@ -853,6 +903,9 @@ wss.on('connection', (ws) => {
     for (const [id, pending] of pendingUploads) {
       if (pending.ws === ws) clearPendingUpload(id);
     }
+    for (const [id, pending] of pendingImages) {
+      if (pending.ws === ws) clearPendingImage(id);
+    }
     console.log('🔴 Cliente desconectado');
   });
 });
@@ -867,9 +920,12 @@ interval = setInterval(() => {
 
 // --- Main ---
 (async () => {
-  console.log(`📌 Subdomínio: ${SUBDOMAIN}`);
+  if (TUNNEL_MODE_RAW === 'lt') {
+    console.log('ℹ️ loca.lt foi removido. Usando túnel Cloudflare.');
+  }
+  console.log(`📌 Sessão: ${SUBDOMAIN}`);
   console.log(`📌 Porta: ${PORT}`);
-  console.log(`📌 Túnel: ${TUNNEL_MODE}${TUNNEL_MODE === 'lt' ? ` (${TUNNEL_HOST})` : ''}`);
+  console.log(`📌 Túnel: ${TUNNEL_MODE}`);
   if (currentText) console.log('📄 Estado anterior restaurado do disco.');
 
   await killPortIfBusy(PORT);

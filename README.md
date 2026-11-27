@@ -5,49 +5,30 @@ Editor compartilhado em tempo real (estilo dontpad): o que você digita ou envia
 ## Uso
 
 ```bash
-node launcher.js <subdominio> <porta> [modo-tunel]
+node launcher.js <nome> <porta> [modo-tunel]
 ```
 
-> **loca.lt:** reserva o subdomínio pedido quando está livre (`https://eafigueira.loca.lt`). Se já estiver em uso (outra instância sua ou de outra pessoa), o servidor devolve um nome aleatório — o launcher **rejeita** isso e fica tentando até liberar.
+O acesso público usa um **Cloudflare quick tunnel** (`https://*.trycloudflare.com`), o mesmo modelo do folder-bridge. O `cloudflared` é usado do `PATH` se existir; senão o launcher reaproveita `~/.folder-bridge/bin` ou baixa a release em `~/.code-mirror/bin`.
+
+O primeiro argumento é só o nome da sessão no console. A URL pública é gerada pela Cloudflare e muda a cada execução.
 
 | Modo | Descrição |
 |------|-----------|
-| `lt` (padrão) | Expõe via [loca.lt](https://loca.lt) — mesmo fluxo de antes, com reconexão melhorada |
-| `cloudflare` | Usa `cloudflared tunnel` (URL `*.trycloudflare.com`) — **recomendado se loca.lt cair muito** |
+| `cloudflare` (padrão) | Quick tunnel via `cloudflared` |
 | `none` | Só `localhost` / rede local (sem túnel público) |
 
 Exemplos:
 
 ```bash
 node launcher.js meu-pad 3000
-node launcher.js meu-pad 3000 cloudflare
 node launcher.js meu-pad 3000 none
 ```
 
-Variáveis de ambiente opcionais:
+Variável de ambiente opcional:
 
-- `TUNNEL_MODE` — mesmo que o 3º argumento (`lt`, `cloudflare`, `none`)
-- `TUNNEL_HOST` — servidor localtunnel (padrão: `https://loca.lt`)
-- `TUNNEL_RELEASE_TOKEN` — token opcional para `DELETE /api/tunnels/{subdominio}` ao encerrar (não documentado publicamente pelo loca.lt)
+- `TUNNEL_MODE` — mesmo que o 3º argumento (`cloudflare` ou `none`)
 
-### API do loca.lt usada pelo launcher
-
-| Momento | Chamada | Interpretação |
-|---------|---------|----------------|
-| Antes de conectar | `GET /api/tunnels/{nome}/status` | `404` = livre · `200` = em uso |
-| Ao encerrar (Ctrl+C) | `tunnel.close()` + nova verificação de status | confirma se liberou |
-| Opcional ao encerrar | `DELETE /api/tunnels/{nome}` + `Authorization: Bearer …` | só se `TUNNEL_RELEASE_TOKEN` estiver definido |
-
-## Cloudflare (mais estável)
-
-1. Instale o [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/) e deixe no `PATH`.
-2. Inicie com modo `cloudflare`:
-
-```bash
-node launcher.js meu-pad 3000 cloudflare
-```
-
-A URL pública aparece no console (muda a cada execução no quick tunnel).
+A URL pública aparece no console e fica salva em `tunnel-url.txt`.
 
 ## O que mudou na estabilidade
 
@@ -61,4 +42,4 @@ A URL pública aparece no console (muda a cada execução no quick tunnel).
 npx pkg .
 ```
 
-Gera `editor.exe` conforme `package.json`.
+Gera `code-mirror.exe` conforme `package.json`.
