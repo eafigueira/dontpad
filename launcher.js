@@ -43,6 +43,9 @@ let tunnelBackoffMs = 2000;
 const TUNNEL_BACKOFF_MAX = 60000;
 let tunnelStarting = false;
 let tunnelHealthFailures = 0;
+let tunnelPublicReady = false;
+const TUNNEL_DNS_POLL_MS = 5000;
+const TUNNEL_DNS_LOG_MS = 15000;
 
 const isPkg = typeof process.pkg !== 'undefined';
 const BASE_DIR = isPkg ? process.cwd() : __dirname;
@@ -156,6 +159,7 @@ async function closeTunnel() {
   }
 
   tunnelUrl = null;
+  tunnelPublicReady = false;
 }
 
 function stopServer() {
@@ -343,42 +347,133 @@ function scheduleSaveState(text) {
 
 function publishTunnelUrl(url) {
   tunnelUrl = url;
+  tunnelPublicReady = false;
   fs.writeFileSync(TUNNEL_URL_FILE, `${url}\n`, 'utf8');
   console.log('');
   console.log(`🌐 URL pública: ${url}`);
   console.log(`   (salva em ${TUNNEL_URL_FILE})`);
+  console.log('⏳ Aguardando a Cloudflare publicar o DNS deste hostname...');
+  console.log('   Não reinicie o processo: um túnel novo troca o link e a espera recomeça.');
   console.log('');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function dohQueryA(hostname) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      {
+        headers: { Accept: 'application/dns-json', 'User-Agent': 'code-mirror' },
+        timeout: 10000,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const json = JSON.parse(body);
+            const answers = (json.Answer || []).filter((item) => item.type === 1 && item.data);
+            resolve(answers.map((item) => item.data));
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve([]);
+    });
+    req.on('error', () => resolve([]));
+  });
+}
+
+function lookupViaDoh(hostname, options, callback) {
+  dohQueryA(hostname).then((ips) => {
+    if (!ips.length) {
+      const err = new Error(`ENOTFOUND ${hostname}`);
+      err.code = 'ENOTFOUND';
+      callback(err);
+      return;
+    }
+    if (options && options.all) {
+      callback(
+        null,
+        ips.map((address) => ({ address, family: 4 }))
+      );
+      return;
+    }
+    callback(null, ips[0], 4);
+  });
+}
+
+function probePublicHealth(publicUrl) {
+  return new Promise((resolve) => {
+    const url = new URL(publicUrl);
+    const req = https.request(
+      {
+        hostname: url.hostname,
+        port: 443,
+        path: '/health',
+        method: 'GET',
+        timeout: 15000,
+        lookup: lookupViaDoh,
+        servername: url.hostname,
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+
+async function waitForPublicTunnel(url) {
+  const hostname = new URL(url).hostname;
+  const startedAt = Date.now();
+  let lastLog = 0;
+
+  while (!shuttingDown && tunnelUrl === url && cloudflareProcess) {
+    const ips = await dohQueryA(hostname);
+    if (ips.length && (await probePublicHealth(url))) {
+      tunnelPublicReady = true;
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      console.log(`✅ URL acessível em ${elapsedSec}s: ${url}`);
+      return true;
+    }
+
+    const now = Date.now();
+    if (now - lastLog >= TUNNEL_DNS_LOG_MS) {
+      lastLog = now;
+      const elapsedSec = Math.round((now - startedAt) / 1000);
+      const reason = ips.length ? 'DNS ok, origem ainda sem HTTP 200' : 'DNS ainda NXDOMAIN';
+      console.log(`⏳ ${reason} (${elapsedSec}s). Mantendo o mesmo túnel: ${url}`);
+    }
+
+    await sleep(TUNNEL_DNS_POLL_MS);
+  }
+
+  return false;
 }
 
 function startTunnelHealthCheck() {
   if (tunnelHealthTimer || !tunnelUrl || TUNNEL_MODE === 'none') return;
 
   tunnelHealthTimer = setInterval(async () => {
-    if (!tunnelUrl || shuttingDown) return;
+    if (!tunnelUrl || shuttingDown || !tunnelPublicReady) return;
 
-    const url = new URL(tunnelUrl);
-    const lib = url.protocol === 'https:' ? https : http;
-    const ok = await new Promise((resolve) => {
-      const req = lib.request(
-        {
-          hostname: url.hostname,
-          port: url.port || (url.protocol === 'https:' ? 443 : 80),
-          path: '/health',
-          method: 'GET',
-          timeout: 15000,
-        },
-        (res) => {
-          res.resume();
-          resolve(res.statusCode === 200);
-        }
-      );
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(false);
-      });
-      req.on('error', () => resolve(false));
-      req.end();
-    });
+    const ok = await probePublicHealth(tunnelUrl);
 
     if (ok) {
       tunnelHealthFailures = 0;
@@ -476,6 +571,13 @@ async function startTunnel() {
     await closeTunnel();
     await new Promise((r) => setTimeout(r, 1500));
     await startCloudflareTunnel();
+    const ready = await waitForPublicTunnel(tunnelUrl);
+    if (!ready) {
+      if (!shuttingDown && !tunnelReconnectTimer) {
+        scheduleTunnelReconnect('túnel encerrou antes de ficar acessível');
+      }
+      return;
+    }
     resetTunnelBackoff();
     startTunnelHealthCheck();
   } catch (err) {

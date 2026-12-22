@@ -30,6 +30,8 @@ Variável de ambiente opcional:
 
 A URL pública aparece no console e fica salva em `tunnel-url.txt`.
 
+Desde meados de dezembro de 2026 a Cloudflare pode levar vários minutos para publicar o DNS de um quick tunnel novo (`*.trycloudflare.com`). O launcher espera o mesmo hostname ficar acessível e **não** recria o túnel nesse intervalo: reiniciar troca o link e a espera recomeça. Enquanto isso, `http://localhost:<porta>` continua valendo.
+
 ## O que mudou na estabilidade
 
 - **Servidor:** backoff exponencial na reconexão do túnel, evita várias reconexões ao mesmo tempo, health check a cada 45s e reconexão proativa se o túnel parar de responder.
